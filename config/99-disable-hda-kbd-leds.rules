@@ -1,0 +1,4 @@
+# Force Realtek ALC236 HDA mute/micmute keyboard LEDs off on HP EliteBook 630 G9
+# Prevents electrical coupling from the LED line into the keyboard flex/EC matrix.
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="hda::mute", ATTR{trigger}="none", ATTR{brightness}="0"
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="hda::micmute", ATTR{trigger}="none", ATTR{brightness}="0"
