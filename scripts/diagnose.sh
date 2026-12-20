@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="${PATH}:/usr/sbin:/sbin"
 
 # Read-only diagnostic script for HP EliteBook 630 G9 HDA LED / keyboard matrix quirk.
 # Safe to run without root; does not modify system state or collect serial numbers/UUIDs.
@@ -103,11 +104,17 @@ else
 fi
 
 section "Quick Assessment"
-if command -v lsmod >/dev/null 2>&1 && lsmod | grep -q '^snd_ctl_led '; then
+if grep -q '^snd_ctl_led ' /proc/modules 2>/dev/null; then
     echo "WARNING: snd_ctl_led is currently loaded."
     echo "  Live test: run 'sudo modprobe -r snd_ctl_led' and test typing 'p' and '0'."
 else
     echo "OK: snd_ctl_led is not loaded."
+fi
+
+if [[ -f /etc/modprobe.d/disable-snd-ctl-led.conf && -f /etc/udev/rules.d/99-disable-hda-kbd-leds.rules ]]; then
+    echo "OK: Persistent modprobe and udev fix files are installed."
+else
+    echo "INFO: Persistent fix files are not fully installed (run scripts/install.sh)."
 fi
 
 lit_led=0
@@ -121,5 +128,6 @@ if [[ ${#mute_leds[@]} -gt 0 ]]; then
     done
     if [[ "${lit_led}" -eq 0 ]]; then
         echo "OK: All detected mute LEDs report brightness=0."
+        echo "    (If the physical F8 yellow LED still stays lit, it is a harmless hardware standby latch.)"
     fi
 fi

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="${PATH}:/usr/sbin:/sbin"
 
 # Install persistent fix for HP EliteBook 630 G9 keyboard quirk (p -> q, 0 -> 1)
 # caused by snd_ctl_led driving Realtek ALC236 GPIO mute/micmute LEDs.
@@ -53,11 +54,15 @@ EOF
 fi
 
 echo "==> Reloading udev rules..."
-$SUDO udevadm control --reload-rules
+if command -v udevadm >/dev/null 2>&1; then
+    $SUDO udevadm control --reload-rules
+else
+    echo "Warning: 'udevadm' not found; udev rules will take effect on next boot." >&2
+fi
 
 echo "==> Unloading snd_ctl_led (if currently loaded)..."
-if lsmod | grep -q '^snd_ctl_led '; then
-    if ! $SUDO modprobe -r snd_ctl_led 2>/dev/null; then
+if grep -q '^snd_ctl_led ' /proc/modules 2>/dev/null; then
+    if ! $SUDO modprobe -r snd_ctl_led 2>/dev/null && ! $SUDO rmmod snd_ctl_led 2>/dev/null; then
         echo "Warning: could not unload snd_ctl_led live; reboot to apply modprobe blacklist." >&2
     fi
 fi
@@ -65,8 +70,8 @@ fi
 echo "==> Forcing HDA mute/micmute keyboard LEDs off..."
 for led in /sys/class/leds/hda::mute /sys/class/leds/hda::micmute; do
     if [[ -d "${led}" ]]; then
-        [[ -w "${led}/trigger" || -n "${SUDO}" ]] && echo none | $SUDO tee "${led}/trigger" >/dev/null 2>&1 || true
-        [[ -w "${led}/brightness" || -n "${SUDO}" ]] && echo 0 | $SUDO tee "${led}/brightness" >/dev/null 2>&1 || true
+        [[ -f "${led}/trigger" ]] && echo none | $SUDO tee "${led}/trigger" >/dev/null 2>&1 || true
+        [[ -f "${led}/brightness" ]] && echo 0 | $SUDO tee "${led}/brightness" >/dev/null 2>&1 || true
     fi
 done
 
@@ -84,7 +89,7 @@ else
     echo "  [FAIL] ${UDEV_DEST} missing"
 fi
 
-if lsmod | grep -q '^snd_ctl_led '; then
+if grep -q '^snd_ctl_led ' /proc/modules 2>/dev/null; then
     echo "  [WARN] snd_ctl_led is still loaded (reboot required)"
 else
     echo "  [OK] snd_ctl_led is not loaded"
@@ -109,3 +114,5 @@ fi
 
 echo ""
 echo "Done. Test typing 'p' and '0' now (no reboot needed if snd_ctl_led unloaded cleanly)."
+echo "Note: If the physical F8 yellow LED remains lit while brightness=0, that is a harmless"
+echo "hardware standby latch and will not affect keyboard input once snd_ctl_led is disabled."

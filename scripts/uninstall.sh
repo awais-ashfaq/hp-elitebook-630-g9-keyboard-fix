@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="${PATH}:/usr/sbin:/sbin"
 
 # Uninstall HP EliteBook 630 G9 keyboard fix (restores default snd_ctl_led / HDA LED behavior).
 
@@ -34,7 +35,9 @@ else
 fi
 
 echo "==> Reloading udev rules..."
-$SUDO udevadm control --reload-rules
+if command -v udevadm >/dev/null 2>&1; then
+    $SUDO udevadm control --reload-rules
+fi
 
 echo ""
 echo "==> Verification status:"
