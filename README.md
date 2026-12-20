@@ -1,10 +1,10 @@
 # HP EliteBook 630 G9 Keyboard Quirk Fix (`p` → `q`, `0` → `1`)
 
-An end-to-end hardware/firmware case study and permanent Linux fix for the **HP EliteBook 630 G9** keyboard bug where pressing **`p`** outputs **`q`** and pressing **`0`** outputs **`1`** once the OS audio driver initializes the Realtek ALC236 mute/mic-mute keyboard LEDs.
+A hardware/firmware debugging postmortem and permanent Linux fix for an **HP EliteBook 630 G9** bug where pressing **`p`** types **`q`** and pressing **`0`** types **`1`**—caused not by a broken keyboard, but by the Realtek ALC236 audio driver energizing the keyboard mute/mic-mute LEDs (`snd_ctl_led`).
 
 ## Quick Fix (One Command)
 
-> Tip: If your built-in `p` and `0` keys are currently broken, copy-paste the one-liner below (or test immediately with `sudo modprobe -r snd_ctl_led`, which takes effect live with no reboot).
+> Tip: If your `p` and `0` keys are currently broken, copy-paste the one-liner below—or test immediately with `sudo modprobe -r snd_ctl_led` (takes effect live, no reboot needed).
 
 **Option A — Direct one-liner (`curl | sudo bash`):**
 
@@ -26,24 +26,35 @@ sudo ./scripts/install.sh
 sudo modprobe -r snd_ctl_led
 ```
 
-If `p` and `0` immediately start typing cleanly after running `sudo modprobe -r snd_ctl_led`, you have this exact bug and the installer above makes the fix permanent across reboots and suspend/resume.
+If `p` and `0` start working the instant `snd_ctl_led` unloads, you have this exact bug. Audio playback, microphone capture, and the F6/F8 mute *keys* all continue working normally—only software control of the physical mute indicator LEDs is disabled.
 
 ---
 
-## Problem & Symptoms
+## The "Replace Your Keyboard" Trap (Why This Repo Exists)
 
-- Pressing **`p`** outputs **`q`**; pressing **`0`** outputs **`1`**.
-- Occurs identically on **both Linux (bare TTY, Wayland, X11) and Windows** as soon as the OS boots normally.
-- The **F8 microphone-mute yellow LED** is illuminated when the audio driver initializes.
-- The exact same physical keys work **cleanly (`p0`)** in:
-  - **UEFI / BIOS setup**
-  - **Limine / bootloader prompts** (across reboots)
-  - Early Linux boot via **`init=/bin/sh`** (before PCI audio drivers bind)
-- External USB keyboards are completely unaffected.
+We were genuinely ready to tear this laptop apart and order a replacement keyboard.
+
+This bug is uniquely maddening because **every classic diagnostic signal screams "dead hardware"**:
+
+1. **`p` outputs `q` and `0` outputs `1`** — two keys in the exact same physical column/adjacent scan lines of the keyboard matrix, the textbook signature of a shorted membrane or damaged ribbon cable.
+2. **It reproduces identically on both Linux and Windows** — ruling out a desktop environment, distro, or single-OS quirk.
+3. **Even raw PS/2 I/O port `0x60` (`i8042.debug=1`) shows identical hex bytes (`0x10` for both `p`/`q`, `0x02` for both `0`/`1`)** — proving the corruption already exists before Linux's `atkbd` or input stack ever sees the keystroke.
+
+Show those three facts to any troubleshooting guide, AI assistant, or repair shop and the verdict is unanimous: *"Your keyboard membrane/flex ribbon is physically shorted. Replace the keyboard."*
+
+### The One Contradiction That Saved the Keyboard
+
+One stubborn fact refused to fit the "broken hardware" theory:
+
+**`p` and `0` worked cleanly every single time inside HP UEFI/BIOS setup and at the Limine bootloader prompt—literally 2 seconds before Linux started—and broke 60 seconds later once the OS booted.**
+
+A physically shorted keyboard membrane does not wait for `systemd` to finish booting before shorting out. Something the operating system initialized during boot was corrupting the Embedded Controller's key matrix live. That single contradiction was the only reason we kept digging instead of replacing a perfectly good keyboard.
+
+---
 
 ## Affected Hardware & Firmware
 
-Confirmed on the following configuration:
+Confirmed on the following machine:
 
 | Component | Details |
 | --- | --- |
@@ -55,37 +66,33 @@ Confirmed on the following configuration:
 | **Audio Codec** | Realtek ALC236 (Vendor `0x10ec0236`, SSID `103c:89aa`, rev `0x100002`) |
 | **LED Class Devices** | `hda::mute` and `hda::micmute` on ALC236 GPIO `IO[0]` / `IO[1]` |
 
-> Other HP EliteBook / ProBook G9–G10 units sharing this keyboard assembly and Realtek ALC236 GPIO LED wiring may exhibit the same behavior. Run [`scripts/diagnose.sh`](scripts/diagnose.sh) (read-only, no root required) to check your hardware.
+> Other HP EliteBook / ProBook G9–G10 laptops sharing this keyboard assembly and Realtek ALC236 GPIO LED wiring may exhibit the same failure. Run [`scripts/diagnose.sh`](scripts/diagnose.sh) (read-only, safe without root) to inspect your hardware.
 
 ---
 
-## What Didn't Work (Ruled Out)
+## Step-by-Step Failure Diagnosis (Every Dead End, in Order)
 
-Documented here so nobody else wastes hours on the same dead ends:
+Every dead end is documented in the exact order we hit it so nobody else burns hours re-testing the same hypotheses.
 
-| Attempted Fix / Hypothesis | What Was Tested | Result / Why It Failed |
-| --- | --- | --- |
-| **Wayland / Hyprland / XKB / `fcitx5` layout resets** | Reset keyboard layouts, XKB options, and `fcitx5` input method state | Only cleared dead keys / accents. Did **not** fix `p` → `q` or `0` → `1` (which also reproduced on bare TTY and Windows). |
-| **HP EC hard reset** | Full shutdown, AC unplugged, 25–30 second power-button hold | No effect; corruption returned immediately upon OS boot. |
-| **BIOS / EC firmware updates (`fwupdmgr`)** | Checked LVFS via `fwupdmgr` and verified system firmware versions | Already running latest BIOS (`U75 Ver. 01.19.01`) and EC (`7.119`); no update available and no effect. |
-| **`i8042.dumbkbd=1`** | Booted with PS/2 dumb keyboard mode enabled | No effect; `p` still emitted `q` and `0` still emitted `1`. |
-| **`i8042.direct=1`** | Forced PS/2 controller into raw AT Set 2 mode (bypassing Set 1 translation) | No effect on `p`/`0`, and **broke Backspace, `/`, and Super**. Do not use. |
-| **`i8042.reset=1 i8042.nomux=1 i8042.nopnp=1`** | Forced i8042 controller reset, disabled AUX multiplexing and PNP discovery | No effect. |
-| **HP / Intel platform kernel modules** | Manually tested `modprobe hp_wmi`, `modprobe hp_bioscfg`, and `modprobe intel_hid` in isolation | All loaded cleanly and **passed** (`p0` remained intact). |
-| **All non-PCI `udev` subsystems** | Triggered individually from `init=/bin/sh` via `udevadm trigger --action=add --subsystem-match=<subsys>` across: `input`, `serio`, `leds`, `acpi`, `platform`, `hid`, `usb`, `i2c`, `wmi`, `cpu`, `spi`, `mtd`, `sound`, `hdaudio`, `backlight`, `thermal`, `power_supply` | Every single non-PCI subsystem **passed** (`p0` remained intact). Only `--subsystem-match=pci` triggered the corruption. |
+### Phase 1 — Userspace & Layouts (The Partial Red Herring)
 
----
+- **Hypothesis:** A corrupted Wayland/Hyprland XKB layout, input method (`fcitx5`), or key remapper was mangling keystrokes.
+- **What we tested:**
+  - Found accidental `kb_layout = "us,dk,eu"` and `kb_variant = "intl"` overrides in Hyprland / `fcitx5` and reset them to plain `us`.
+  - Audited `xkbcli`, `udev` `hwdb`, `.Xmodmap`, and checked for `keyd` / `kanata` daemons.
+- **What failed / what it proved:**
+  - Clearing the layout overrides fixed dead-key accents (like `iḿ` and Danish `ø`)—an infuriating partial red herring that looked like progress for a moment—but **`p` → `q` and `0` → `1` remained completely untouched**.
+  - `xkbcli`, `hwdb`, `.Xmodmap`, `keyd`, and `kanata` were all clean. Worse, the exact same corruption reproduced on bare virtual consoles (TTY) and in Windows.
 
-## Exact Reproducible Bisect Trail
+### Phase 2 — Raw Hardware Port `0x60` Capture (The Scariest Dead End)
 
-The investigation narrowed the fault from userspace all the way down to raw I/O port `0x60` bytes and the exact kernel module triggering the hardware coupling.
-
-### 1. Proving Corruption Originates Below Linux Input (`i8042.debug=1`)
-
-Booting with `i8042.debug=1` and `i8042.unmask_kbd_data=1` captures every raw byte arriving from the Embedded Controller over PS/2 I/O port `0x60` before `atkbd`, `evdev`, XKB, or any compositor sees it:
+- **Hypothesis:** Maybe Linux's `atkbd` scancode table or `evdev` mapping was translating `p`/`0` wrongly, even if userspace wasn't.
+- **What we tested:**
+  - Enabled `/sys/module/i8042/parameters/debug` (immediately hit the kernel's `**` keystroke-masking gotcha—modern kernels redact keyboard data bytes as `**` in `dmesg` unless you also enable `unmask_kbd_data=1` via `/sys/module/i8042/parameters/unmask_kbd_data` or kernel param `i8042.unmask_kbd_data=1`).
+  - Pressed `q`, `p`, `1`, and `0` while watching raw PS/2 interrupts in `dmesg`:
 
 ```text
-# Expected AT Set 1 scancodes:
+# Expected AT Set 1 scancodes from port 0x60:
 #   q = make 0x10 / break 0x90    |    p = make 0x19 / break 0x99
 #   1 = make 0x02 / break 0x82    |    0 = make 0x0b / break 0x8b
 
@@ -106,53 +113,85 @@ i8042: [14890] 02 <- i8042 (interrupt, 0, 1)
 i8042: [14919] 82 <- i8042 (interrupt, 0, 1)
 ```
 
-Because port `0x60` was already delivering `0x10`/`0x90` for both `p` and `q`, and `0x02`/`0x82` for both `0` and `1`, no userspace keymap, `evdev` quirk, or `i8042` translation flag could possibly cause—or remap away—the bug (since `p` and `q` were indistinguishable at the controller boundary).
+- **What failed / what it proved:**
+  - The raw bytes coming directly off hardware port `0x60` were **bit-for-bit identical** for `p`/`q` (`10`/`90`) and `0`/`1` (`02`/`82`).
+  - No userspace tool, XKB rule, or `evdev` remap could *ever* fix this because `p` and `q` were already indistinguishable at the hardware controller boundary. This was the point where buying a replacement keyboard felt almost unavoidable.
 
-### 2. Boot-Stage & `udev` Bisect
+### Phase 3 — Firmware, EC Reset & `i8042` Boot Flag Dead Ends
+
+- **Hypothesis:** Either buggy BIOS/EC firmware, a wedged EC state, NumLock/PS2 initialization, or Linux's `i8042` controller quirks were confusing the keyboard controller during boot.
+- **What we tested & what happened:**
+  1. **`dmidecode` + `fwupdmgr`:** Confirmed system was already on the latest HP BIOS (`U75 Ver. 01.19.01`) and EC (`7.119`), with no LVFS updates pending.
+  2. **HP EC 30-second hard reset:** Powered off, unplugged AC, held power button 25–30 seconds → **failed** (`p`/`0` broke again as soon as OS booted).
+  3. **`numlock_by_default = false` + live `serio0` reconnect** (`echo -n reconnect | sudo tee /sys/bus/serio/devices/serio0/drvctl`) → **failed**.
+  4. **`i8042.dumbkbd=1`** (verified active in `/proc/cmdline`) → **failed** (`p`/`0` still produced `q`/`1`).
+  5. **`i8042.direct=1`** → switched the driver to `AT Raw Set 2 keyboard`, **still failed on `p`/`0`**, and **broke Backspace, `/`, and Super**. (Do not use.)
+  6. **`i8042.reset=1 i8042.nomux=1 i8042.nopnp=1`** → brought Backspace, `/`, and Super back, **still failed on `p`/`0`**.
+- **What it proved:** The PS/2 `i8042` driver wasn't misconfiguring the keyboard controller at all. Something *outside* the keyboard subsystem was poisoning the EC during boot.
+
+### Phase 4 — The Boot Bisect That Cracked It Wide Open
+
+Since `p` and `0` worked in UEFI and Limine literally 2 seconds before Linux booted, we stopped guessing and ran a binary search across the Linux boot sequence.
+
+1. **Booted with `init=/bin/sh`:**
+   - *(Gotcha: the first attempt hit a blank screen because Plymouth's `splash quiet` hid the shell prompt. Removing `splash quiet` dropped straight into `sh-5.3#`.)*
+   - Typed `p0` at `sh-5.3#` → **`p0` WORKED!**
+   - **Proved 100%:** The keyboard hardware, BIOS, EC, and base Linux kernel were all completely healthy. Something loaded *after* kernel init was breaking the keyboard live.
+2. **Tested HP/Intel platform modules inside `init=/bin/sh`:**
+   - Manually ran `modprobe hp_wmi`, `modprobe hp_bioscfg`, `modprobe intel_hid` → **`p0` still worked.**
+3. **Booted `systemd.unit=multi-user.target`:**
+   - Typed `p0` → **`q1` broke.** (Ruled out Hyprland, Wayland, `fcitx5`, and the entire graphical stack.)
+4. **Booted `systemd.unit=rescue.target`:**
+   - Typed `p0` → **`q1` ALREADY broke.** (Ruled out `intel_lpmd`, `thermald`, `upower`, `bluetooth`, `alsa-restore`, `NetworkManager`, and regular system services.)
+5. **Back in `init=/bin/sh` — tested early boot units & major drivers manually:**
+   - Ran `systemd-vconsole-setup`, `systemd-modules-load`, and manually loaded 7 major hardware modules: `i2c_hid_acpi`, `snd_sof_pci_intel_tgl`, `btusb`, `iwlwifi`, `typec_ucsi`, `thunderbolt`, `i915` → **`p0` still worked!**
+6. **Started `udevd` and triggered coldplug inside `init=/bin/sh`:**
+   ```bash
+   /usr/lib/systemd/systemd-udevd --daemon
+   udevadm trigger --action=add
+   ```
+   - **BOOM — instantly flipped `p0` → `q1` on command!** For the first time, we could trigger the bug deterministically in 1 second.
+7. **Bisected every `udev` subsystem one by one (`udevadm trigger --action=add --subsystem-match=<subsys>`):**
+   - Tested all 17 non-PCI subsystems: `input`, `serio`, `leds`, `acpi`, `platform`, `hid`, `usb`, `i2c`, `wmi`, `cpu`, `spi`, `mtd`, `sound`, `hdaudio`, `backlight`, `thermal`, `power_supply` → **every single one passed (`p0` stayed clean).**
+   - Ran `udevadm trigger --action=add --subsystem-match=pci` → **instantly flipped `p0` → `q1`!**
+8. **Unloaded PCI / audio drivers live (`lspci -k`):**
+   - Booted normally into the broken state (`q1`), inspected bound PCI drivers, and started unloading audio/LED modules live—starting with:
+   ```bash
+   sudo modprobe -r snd_ctl_led
+   ```
+   - **`p0` came back immediately on the very first unload—no reboot required!**
+
+### What Didn't Work (Quick-Scan Summary)
+
+| Ruled-Out Attempt | Result |
+| --- | --- |
+| Hyprland / XKB / `fcitx5` layout reset (`us,dk,eu` / `intl`) | Fixed dead-key accents (`iḿ`, `ø`), did **not** fix `p` → `q` / `0` → `1` |
+| `xkbcli`, `udev hwdb`, `.Xmodmap`, `keyd` / `kanata` | All clean |
+| BIOS / EC update check (`dmidecode`, `fwupdmgr`) | Already on latest (`U75 Ver. 01.19.01`, EC `7.119`) |
+| HP EC 30-second power-hold hard reset | No effect |
+| `numlock_by_default = false` + live `serio0` reconnect | No effect |
+| `i8042.dumbkbd=1` | No effect |
+| `i8042.direct=1` | Switched to AT Raw Set 2, no effect on `p`/`0`, **broke Backspace, `/`, and Super** |
+| `i8042.reset=1 i8042.nomux=1 i8042.nopnp=1` | Restored Backspace/`/`/Super, no effect on `p`/`0` |
+| Manual `hp_wmi`, `hp_bioscfg`, `intel_hid` | Passed (`p0` stayed clean) |
+| Manual `systemd-vconsole-setup`, `systemd-modules-load`, `i2c_hid_acpi`, `snd_sof_pci_intel_tgl`, `btusb`, `iwlwifi`, `typec_ucsi`, `thunderbolt`, `i915` | Passed (`p0` stayed clean) |
+| All 17 non-PCI `udev` subsystems (`input`, `serio`, `leds`, `acpi`, `platform`, `hid`, `usb`, `i2c`, `wmi`, `cpu`, `spi`, `mtd`, `sound`, `hdaudio`, `backlight`, `thermal`, `power_supply`) | Passed (`p0` stayed clean) |
+
+---
+
+## Root Cause & The F8 Mic-Mute LED Clue
+
+Once `snd_ctl_led` was caught red-handed, the hardware evidence lined up cleanly:
 
 ```text
-UEFI / BIOS & Limine bootloader (across reboots)   ──► p0 WORKS
-        │
-        ▼
-init=/bin/sh (kernel only, no udevd, no PCI audio) ──► p0 WORKS
-        │
-        ▼
-systemd.unit=rescue.target (systemd-udevd runs)    ──► q1 FAILS
-        │
-        ▼
-Inside init=/bin/sh:
-  systemd-udevd --daemon
-  udevadm trigger --action=add                     ──► q1 REPRODUCES ON COMMAND
-        │
-        ▼
-Trigger all 17 non-PCI subsystems individually     ──► p0 WORKS
-  (input, serio, leds, acpi, platform, hid, usb,
-   i2c, wmi, cpu, spi, mtd, sound, hdaudio,
-   backlight, thermal, power_supply)
-        │
-        ▼
-udevadm trigger --action=add --subsystem-match=pci ──► q1 FAILS (PCI driver probe!)
-        │
-        ▼
-Live on broken system:
-  sudo modprobe -r snd_ctl_led                     ──► p0 RESTORED LIVE (no reboot!)
-```
-
-### 3. Hardware & Codec Inspection (Sanitized Logs)
-
-Audio PCI controller (`lspci -nnk`):
-
-```text
+# lspci -nnk (audio controller)
 00:1f.3 Multimedia audio controller [0401]: Intel Corporation Alder Lake PCH-P High Definition Audio Controller [8086:51c8] (rev 01)
 	DeviceName: Onboard Audio
 	Subsystem: Hewlett-Packard Company Device [103c:897a]
 	Kernel driver in use: sof-audio-pci-intel-tgl
 	Kernel modules: snd_soc_avs, snd_sof_pci_intel_tgl, snd_hda_intel
-```
 
-Realtek ALC236 codec GPIO summary (`/proc/asound/card0/codec#0`):
-
-```text
+# /proc/asound/card0/codec#0 (Realtek ALC236 GPIO lines)
 Codec: Realtek ALC236
 Vendor Id: 0x10ec0236
 Subsystem Id: 0x103c89aa
@@ -161,51 +200,41 @@ GPIO: io=3, o=0, i=0, unsolicited=1, wake=0
   IO[0]: enable=1, dir=1, wake=0, sticky=0, data=0, unsol=0
   IO[1]: enable=1, dir=1, wake=0, sticky=0, data=0, unsol=0
   IO[2]: enable=0, dir=0, wake=0, sticky=0, data=0, unsol=0
-```
 
-Exposed LED sysfs devices (`/sys/class/leds/*mute*`):
-
-```text
+# /sys/class/leds/*mute*
 hda::micmute -> /sys/devices/pci0000:00/0000:00:1f.3/ehdaudio0D0/leds/hda::micmute
 hda::mute    -> /sys/devices/pci0000:00/0000:00:1f.3/ehdaudio0D0/leds/hda::mute
 ```
 
----
+Here is the full failure chain:
 
-## Root Cause & the F8 Mic-Mute LED Note
+1. When `udev` probes PCI device **`00:1f.3`**, Intel SOF (`sof-audio-pci-intel-tgl`) and `snd_hda_codec_alc269` initialize the **Realtek ALC236** codec (SSID `103c:89aa`), configure codec GPIO pins **`IO[0]`** and **`IO[1]`** as outputs (`enable=1, dir=1`), and expose `/sys/class/leds/hda::mute` and `/sys/class/leds/hda::micmute`.
+2. Loading **`snd_ctl_led`** binds ALSA mixer mute/capture-switch state to those LED class devices and energizes the keyboard mute LED line via ALC236 GPIO `IO[0]`/`IO[1]`. *(This also explains why loading `snd_sof_pci_intel_tgl` alone inside `init=/bin/sh` didn't break `p0`—without `udevd` bringing up the full codec + `snd_ctl_led` pipeline, the GPIO LED line was never driven.)*
+3. Energizing the HDA GPIO LED line **electrically couples into the keyboard flex cable / Embedded Controller matrix scan lines** (hardware crosstalk/leakage on the shared keyboard ribbon or matrix), pulling scan lines so the EC misreads **`p`** as **`q`** (`0x10`) and **`0`** as **`1`** (`0x02`) before a single byte ever leaves port `0x60`.
+4. That single mechanism explains every mystery:
+   - **UEFI, Limine, and `init=/bin/sh` work** because nothing has driven ALC236 GPIO `IO[0]`/`IO[1]` yet.
+   - **Both Linux and Windows fail** because both OS audio drivers drive the exact same ALC236 GPIO mute LED pins.
+   - **Unloading `snd_ctl_led` fixes `p` and `0` instantly** because it stops driving the offending GPIO LED line.
 
-1. When the Intel SOF / HDA audio driver (`sof-audio-pci-intel-tgl` + `snd_hda_codec_alc269`) initializes the **Realtek ALC236** codec (SSID `103c:89aa`) behind PCI `00:1f.3`, it configures codec GPIO pins **`IO[0]`** and **`IO[1]`** as outputs (`enable=1, dir=1`) and registers two LED class devices:
-   - `/sys/class/leds/hda::mute`
-   - `/sys/class/leds/hda::micmute`
-2. The ALSA **`snd_ctl_led`** kernel module binds mixer mute / capture-switch controls to these LED class devices and drives the keyboard mute LED line via the ALC236 GPIOs.
-3. Driving the HDA GPIO LED line **electrically couples into the keyboard flex cable / EC key-matrix scan lines** (hardware crosstalk/leakage on the shared keyboard ribbon or matrix). That electrical pull causes the Embedded Controller to misread the matrix coordinates for `p` as `q` (`0x10`) and `0` as `1` (`0x02`).
-4. This explains every single symptom:
-   - **UEFI/BIOS, Limine, and `init=/bin/sh` work** because no HDA codec driver has driven ALC236 GPIO `IO[0]`/`IO[1]`.
-   - **Both Linux and Windows fail** because both operating systems' audio drivers drive the exact same ALC236 GPIO LED pins.
-   - **Unloading `snd_ctl_led` and keeping `hda::mute` / `hda::micmute` at `trigger=none`, `brightness=0`** eliminates the electrical disturbance immediately while preserving full audio playback, microphone capture, and F6/F8 mute *key* functionality.
+### The F8 Yellow Mic-Mute LED Clue (Harmless Standby Latch)
 
-### Important Note: F8 Yellow Mic-Mute LED Standby Latch
-
-> On some units, the physical **F8 yellow LED** may remain lit even when `/sys/class/leds/hda::micmute/brightness` reads `0`—or even while the laptop is powered off. This is a **harmless hardware standby latch** on the LED circuit. Once `snd_ctl_led` is disabled and `hda::mute` / `hda::micmute` are held at `brightness=0`, `p` and `0` work cleanly and reliably regardless of whether that LED visually stays lit.
+> **Note:** On some units, the physical **F8 yellow mic-mute LED** may remain visually lit even when `/sys/class/leds/hda::micmute/brightness` reads `0`—or even when the laptop is completely powered off. That residual glow is a **harmless hardware standby latch** on the LED circuit. Once `snd_ctl_led` is disabled and `hda::mute` / `hda::micmute` are held at `trigger=none` and `brightness=0`, `p` and `0` work cleanly and reliably even if the F8 LED stays lit.
 
 ---
 
-## Distro-Agnostic Linux Guide
+## Permanent Fix (Distro-Agnostic Linux)
 
-The fix uses standard Linux kernel (`modprobe.d`) and `udev` mechanisms and works across **Arch / Omarchy**, **Ubuntu / Debian**, **Fedora**, and any other systemd/udev Linux distribution.
+Works on **Arch / Omarchy**, **Ubuntu / Debian**, **Fedora**, and any systemd/udev Linux distribution.
 
-### 1. Automated Install (Recommended)
+### Automated Install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/awais-ashfaq/hp-elitebook-630-g9-keyboard-fix/main/scripts/install.sh | sudo bash
 ```
 
-What [`scripts/install.sh`](scripts/install.sh) does:
-1. Installs `/etc/modprobe.d/disable-snd-ctl-led.conf` to blacklist and hard-disable `snd_ctl_led`.
-2. Installs `/etc/udev/rules.d/99-disable-hda-kbd-leds.rules` to force `hda::mute` and `hda::micmute` to `trigger=none` and `brightness=0`.
-3. Reloads `udev` rules, unloads `snd_ctl_led` live (no reboot required), forces the sysfs LEDs off, and prints a verification summary.
+[`scripts/install.sh`](scripts/install.sh) installs the `modprobe.d` blacklist and `udev` rule, reloads `udev`, unloads `snd_ctl_led` live, forces both sysfs LEDs off, and prints a verification summary.
 
-### 2. Manual Installation
+### Manual Installation
 
 1. **Blacklist and hard-disable `snd_ctl_led`:**
 
@@ -220,7 +249,7 @@ What [`scripts/install.sh`](scripts/install.sh) does:
    install snd_ctl_led /bin/true
    ```
 
-2. **Add the `udev` rule to keep HDA mute LEDs off:**
+2. **Add the `udev` rule to force HDA mute LEDs off:**
 
    ```bash
    sudo install -m 644 config/99-disable-hda-kbd-leds.rules /etc/udev/rules.d/99-disable-hda-kbd-leds.rules
@@ -243,13 +272,13 @@ What [`scripts/install.sh`](scripts/install.sh) does:
    done
    ```
 
-4. **Optional — Rebuild initramfs (only if your distro bundles ALSA modules in initramfs):**
+4. **Optional — Rebuild initramfs (only if your distro packs ALSA modules into initramfs):**
 
    - **Arch / Omarchy:** `sudo mkinitcpio -P` (or `sudo limine-mkinitcpio` if using Limine hooks)
    - **Ubuntu / Debian:** `sudo update-initramfs -u`
    - **Fedora:** `sudo dracut --regenerate-all --force`
 
-### 3. Verification
+### Verification (`diagnose.sh`)
 
 Run the read-only diagnostic script:
 
@@ -266,13 +295,13 @@ lsmod | grep '^snd_ctl_led'
 # Both should report 0
 cat /sys/class/leds/hda::mute/brightness /sys/class/leds/hda::micmute/brightness
 
-# Confirm modprobe maps snd_ctl_led to /bin/true
+# Confirm modprobe resolves snd_ctl_led to /bin/true
 modprobe -c | grep snd_ctl_led
 ```
 
-Then type `p0` on the built-in keyboard—it should register cleanly as `p0` immediately and persist across reboots and suspend/resume.
+Type `p0` on the built-in keyboard—it should register cleanly immediately and persist across reboots and suspend/resume.
 
-### 4. Uninstall
+### Uninstall (`uninstall.sh`)
 
 ```bash
 sudo ./scripts/uninstall.sh
@@ -291,10 +320,10 @@ Reboot (or run `sudo modprobe snd_ctl_led`) to restore default HDA LED behavior.
 
 ## Windows Workaround
 
-Because the underlying fault is electrical coupling when the Realtek ALC236 GPIO LED lines are driven, Windows exhibits the exact same `p` → `q` / `0` → `1` corruption when the vendor audio driver energizes the mute/mic-mute LED:
+Because Windows' vendor audio driver drives the same Realtek ALC236 GPIO mute LED pins, it triggers the exact same `p` → `q` / `0` → `1` electrical coupling:
 
-1. **Quick workaround:** Unmute the microphone (and speakers) in Windows Sound Settings or toggle **F8** so the mic-mute LED turns off. Once the driver stops driving the LED line, `p` and `0` immediately return to normal.
-2. **Persistent driver workaround:** Replace the HP/Realtek vendor audio driver with Microsoft's generic HDA class driver, which does not drive the vendor-specific ALC236 GPIO keyboard LEDs:
+1. **Quick workaround:** Unmute the microphone (and speakers) in Windows Sound Settings or toggle **F8** so the mic-mute LED switches off. Once the driver stops driving the LED line, `p` and `0` recover immediately.
+2. **Persistent driver workaround:** Replace the HP/Realtek vendor audio driver with Microsoft's generic class driver, which does not drive the vendor-specific ALC236 GPIO keyboard LEDs:
    - Open **Device Manager** → **Sound, video and game controllers**.
    - Right-click **Realtek(R) Audio** → **Update driver**.
    - Select **Browse my computer for drivers** → **Let me pick from a list of available drivers on my computer**.
@@ -314,7 +343,7 @@ Because the underlying fault is electrical coupling when the Realtek ALC236 GPIO
 │   ├── install.sh                      # Idempotent installer (local or curl | sudo bash)
 │   └── uninstall.sh                    # Clean uninstaller
 ├── LICENSE                             # MIT License
-└── README.md                           # Full case study, bisect trail, root cause, and fixes
+└── README.md                           # Full debugging postmortem, root cause, and fixes
 ```
 
 ## License
